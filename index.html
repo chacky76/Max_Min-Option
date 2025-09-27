@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Estrattore Opzioni — Standalone</title>
+  <meta name="theme-color" content="#0ea5e9">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <!-- Tailwind CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React 18 UMD + ReactDOM -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <!-- Babel Standalone per JSX in-browser (solo per questa pagina standalone) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Tesseract.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    html, body { background:#f8fafc; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useMemo, useRef, useState } = React;
+
+    // ===================== Utilities =====================
+    const MONTHS = { jan:1,january:1,feb:2,february:2,mar:3,march:3,apr:4,april:4,may:5,jun:6,june:6,jul:7,july:7,aug:8,august:8,sep:9,sept:9,september:9,oct:10,october:10,nov:11,november:11,dec:12,december:12 };
+    const pad = (n)=> String(n).padStart(2,"0");
+    const normYear = (y)=> y<100?2000+y:y;
+
+    function parseDateToken(token){
+      token = token.trim();
+      const mdy = token.match(/^([0-1]?\d)\/(\d{1,2})(?:\/(\d{2,4}))?$/);
+      if(mdy){
+        const m = +mdy[1], d = +mdy[2], y = mdy[3]? normYear(+mdy[3]) : new Date().getFullYear();
+        if(m>=1&&m<=12&&d>=1&&d<=31) return `${y}-${pad(m)}-${pad(d)}`;
+      }
+      const mon = token.match(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:,?\s*(\d{2,4}))?$/i);
+      if(mon){
+        const m = MONTHS[mon[1].toLowerCase()], d = +mon[2], y = mon[3]? normYear(+mon[3]) : new Date().getFullYear();
+        if(m && d>=1 && d<=31) return `${y}-${pad(m)}-${pad(d)}`;
+      }
+      return null;
+    }
+
+    function findDates(line){
+      const out = [];
+      for(const m of line.matchAll(/\b([0-1]?\d\/\d{1,2}(?:\/\d{2,4})?)\b/g)){ const d = parseDateToken(m[1]); if(d) out.push(d); }
+      for(const m of line.matchAll(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,?\s*\d{2,4})?\b/ig)){ const d = parseDateToken(m[0]); if(d) out.push(d); }
+      return [...new Set(out)];
+    }
+
+    function tokenize(line){
+      return line.replace(/[,:;|]/g,' ').split(/\s+/).filter(Boolean);
+    }
+
+    function findStrikes(line, kind){
+      const lower = line.toLowerCase();
+      const isPutCtx = /\bputs?\b/.test(lower);
+      const isCallCtx = /\bcalls?\b/.test(lower);
+      const strikes = new Set();
+      // 6585P / 4600C
+      for(const m of line.matchAll(/\b(\d{3,6})\s*([PC])\b/gi)){
+        const n = +m[1]; const letter = m[2].toUpperCase();
+        if((kind==='put'&&letter==='P') || (kind==='call'&&letter==='C')) strikes.add(n);
+      }
+      // Context numbers and slash lists
+      const ctxOk = (kind==='put'&&isPutCtx) || (kind==='call'&&isCallCtx);
+      if(ctxOk){
+        // slash lists 6580/6585/6590
+        for(const m of line.matchAll(/\b(\d{3,6}(?:\/\d{3,6}){1,})\b/g)){
+          m[1].split('/').forEach(s=>{ const n = +s; if(Number.isFinite(n)) strikes.add(n); });
+        }
+        // single integers 3-6 digits
+        for(const tok of tokenize(line)){
+          if(/^[0-9]{3,6}$/.test(tok)) strikes.add(+tok);
+        }
+      }
+      return [...strikes].sort((a,b)=>a-b);
+    }
+
+    function groupByExpiry(text){
+      const lines = text.split(/\n+/).map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean);
+      const out = { put:{}, call:{} };
+      for(const line of lines){
+        const dates = findDates(line);
+        const puts = findStrikes(line,'put');
+        const calls = findStrikes(line,'call');
+        const handle = (kind, arr)=>{
+          if(arr.length===0) return;
+          if(dates.length===0) return;
+          const d = dates[0];
+          if(!out[kind][d]) out[kind][d] = [];
+          out[kind][d].push(...arr);
+        };
+        handle('put', puts);
+        handle('call', calls);
+      }
+      const pack = (bucket)=> Object.entries(bucket).map(([date, arr])=>{
+        const uniq = [...new Set(arr)].sort((a,b)=>a-b);
+        return { date, min: uniq[0]??null, max: uniq[uniq.length-1]??null };
+      }).sort((a,b)=> a.date.localeCompare(b.date));
+      return { puts: pack(out.put), calls: pack(out.call) };
+    }
+
+    // Helper to timestamp filenames
+    const ts = () => {
+      const d = new Date();
+      const YYYY = d.getFullYear();
+      const MM = pad(d.getMonth()+1);
+      const DD = pad(d.getDate());
+      const hh = pad(d.getHours());
+      const mm = pad(d.getMinutes());
+      const ss = pad(d.getSeconds());
+      return `${YYYY}${MM}${DD}-${hh}${mm}${ss}`;
+    };
+
+    function App(){
+      // Each image keeps { file, url, text }
+      const [images, setImages] = useState([]);
+      const [status, setStatus] = useState('');
+      const [busy, setBusy] = useState(false);
+      const galleryInputRef = useRef(null); // apre Galleria (iPhone/PC)
+      const cameraInputRef = useRef(null);  // fotocamera diretta (iPhone/Android)
+
+      const joinedText = useMemo(()=> images.map(im=> im.text||'').join('\n'), [images]);
+      const parsed = useMemo(()=> groupByExpiry(joinedText), [joinedText]);
+
+      const putAbs = useMemo(()=>{
+        const mins = parsed.puts.map(r=> r.min).filter(v=> v!=null);
+        const maxs = parsed.puts.map(r=> r.max).filter(v=> v!=null);
+        return { min: mins.length? Math.min(...mins): null, max: maxs.length? Math.max(...maxs): null };
+      }, [parsed]);
+      const callAbs = useMemo(()=>{
+        const mins = parsed.calls.map(r=> r.min).filter(v=> v!=null);
+        const maxs = parsed.calls.map(r=> r.max).filter(v=> v!=null);
+        return { min: mins.length? Math.min(...mins): null, max: maxs.length? Math.max(...maxs): null };
+      }, [parsed]);
+
+      function revokeAllUrls(list){ list.forEach(im=> { if(im?.url) URL.revokeObjectURL(im.url); }); }
+
+      function removeImage(idx){
+        setImages(prev => {
+          const clone = [...prev];
+          const [removed] = clone.splice(idx,1);
+          if(removed?.url) URL.revokeObjectURL(removed.url);
+          return clone;
+        });
+      }
+
+      function clearAll(){
+        revokeAllUrls(images);
+        setImages([]);
+        setStatus('Pulito. Nessuna immagine.');
+      }
+
+      function openGallery(){ galleryInputRef.current?.click(); }
+      function openCamera(){ cameraInputRef.current?.click(); }
+
+      function normalizeToFiles(input){
+        if(input instanceof FileList) return Array.from(input);
+        if(Array.isArray(input)) return input;
+        if(input && input.length && input[0] instanceof File) return Array.from(input);
+        return [];
+      }
+
+      async function handleFiles(fileLike){
+        const files = normalizeToFiles(fileLike);
+        if(!files || files.length===0) return;
+
+        const placeholders = files.map(f => ({ file: f, url: URL.createObjectURL(f), text: '' }));
+        setImages(prev => [...prev, ...placeholders]);
+
+        setBusy(true);
+        const newItems = [];
+        for(const [i,f] of files.entries()){
+          setStatus(`OCR ${i+1} / ${files.length}: ${f.name||'immagine'}`);
+          try{
+            const { data } = await window.Tesseract.recognize(f, 'eng');
+            newItems.push({ file: f, url: placeholders[i].url, text: data.text || '' });
+          }catch(e){
+            console.error(e);
+            newItems.push({ file: f, url: placeholders[i].url, text: '' });
+          }
+        }
+        setImages(prev => {
+          const keep = prev.slice(0, prev.length - placeholders.length);
+          return [...keep, ...newItems];
+        });
+        setBusy(false);
+        setStatus('Completato');
+      }
+
+      // ---- SCREENSHOT (PC e iPhone iOS 16.4+) ----
+      async function takeScreenshot(){
+        if(!window.isSecureContext){
+          alert('La cattura schermo richiede HTTPS (o localhost). Apri la pagina su https:// oppure in sviluppo su http://localhost.');
+          return;
+        }
+        if(!navigator.mediaDevices?.getDisplayMedia){
+          alert('La cattura schermo non è supportata su questo dispositivo/browser. Su iPhone serve iOS 16.4+ con Safari.');
+          return;
+        }
+        setBusy(true);
+        setStatus('Seleziona la finestra/scheda da catturare…');
+        let stream;
+        try{
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        }catch(err){
+          console.warn('Cattura annullata o non consentita', err);
+          setBusy(false);
+          setStatus('Cattura schermo annullata.');
+          return;
+        }
+
+        try{
+          const track = stream.getVideoTracks()[0];
+          const blob = await grabBlobFromStream(stream, track);
+          const file = new File([blob], `screenshot-${ts()}.png`, { type: 'image/png' });
+          await handleFiles([file]);
+          setStatus('Screenshot acquisito.');
+        }catch(e){
+          console.error(e);
+          setStatus('Errore durante lo screenshot.');
+        }finally{
+          stream.getTracks().forEach(t => t.stop());
+          setBusy(false);
+        }
+      }
+
+      async function grabBlobFromStream(stream, track){
+        if('ImageCapture' in window){
+          try{
+            const ic = new ImageCapture(track);
+            const bitmap = await ic.grabFrame();
+            const canvas = document.createElement('canvas');
+            canvas.width = bitmap.width; canvas.height = bitmap.height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(bitmap, 0, 0);
+            return await new Promise(resolve => canvas.toBlob(b => resolve(b), 'image/png'));
+          }catch(e){ /* fallback sotto */ }
+        }
+        const video = document.createElement('video');
+        video.setAttribute('playsinline','');
+        video.muted = true;
+        video.srcObject = stream;
+        await new Promise(r => video.onloadedmetadata = r);
+        await video.play();
+        await new Promise(r => setTimeout(r, 120));
+        const w = video.videoWidth || 1280;
+        const h = video.videoHeight || 720;
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, w, h);
+        return await new Promise(resolve => canvas.toBlob(b => resolve(b), 'image/png'));
+      }
+
+      return (
+        <div className="min-h-screen p-5 text-slate-900">
+          <div className="max-w-5xl mx-auto space-y-5">
+            <header className="flex items-center justify-between gap-3 flex-wrap">
+              <h1 className="text-xl sm:text-2xl font-bold">Estrattore Opzioni — PUT & CALL (Standalone)</h1>
+              <div className="flex flex-wrap gap-2">
+                <button onClick={openGallery} disabled={busy} className="px-3 py-2 rounded-xl bg-blue-600 text-white disabled:opacity-50">Galleria (PC/iPhone)</button>
+                <button onClick={openCamera} disabled={busy} className="px-3 py-2 rounded-xl bg-indigo-600 text-white disabled:opacity-50">Fotocamera (iPhone/Android)</button>
+                <button onClick={takeScreenshot} disabled={busy} className="px-3 py-2 rounded-xl bg-emerald-600 text-white disabled:opacity-50">Screenshot (PC/iPhone)</button>
+                <button onClick={clearAll} disabled={busy || images.length===0} className="px-3 py-2 rounded-xl bg-rose-600 text-white disabled:opacity-50">Cancella tutto</button>
+                {/* INPUT GALLERIA: niente capture per forzare l'apertura della libreria foto su iPhone */}
+                <input
+                  ref={galleryInputRef}
+                  className="hidden"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={e=>{ handleFiles(e.target.files); e.currentTarget.value=''; }}
+                />
+                {/* INPUT FOTOCAMERA: capture=environment per scatto diretto; niente multiple per compat iOS */}
+                <input
+                  ref={cameraInputRef}
+                  className="hidden"
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={e=>{ handleFiles(e.target.files); e.currentTarget.value=''; }}
+                />
+              </div>
+            </header>
+
+            <div className="rounded-2xl p-4 bg-white border space-y-3">
+              <div className="text-sm text-slate-600">{busy? 'Elaborazione…' : status || 'In attesa'}</div>
+              {images.length>0 ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {images.map((im,i)=> (
+                    <div key={i} className="relative group">
+                      <img src={im.url} alt={im.file?.name||`img-${i}`} className="rounded-lg border w-full h-auto" />
+                      <button
+                        onClick={()=>removeImage(i)}
+                        className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition px-2 py-1 text-xs rounded-md bg-black/70 text-white"
+                        title="Rimuovi questa immagine"
+                      >Rimuovi</button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-slate-500 text-sm">Nessuna immagine. Usa <em>Galleria</em>, <em>Fotocamera</em> oppure <em>Screenshot</em>.</div>
+              )}
+            </div>
+
+            <Results putAbs={putAbs} callAbs={callAbs} parsed={parsed} />
+
+            <div className="rounded-2xl bg-white border p-4 text-xs text-slate-600 space-y-2">
+              <div><strong>Requisiti Screenshot:</strong> HTTPS (o <code>localhost</code>). Se incorpori in un iframe, aggiungi <code>allow="display-capture"</code> all'iframe.</div>
+              <div><strong>iPhone:</strong> il bottone <em>Galleria</em> apre la libreria foto; <em>Fotocamera</em> apre la fotocamera. La cattura schermo su iOS può limitarsi alla scheda corrente.</div>
+              <div>Funziona 100% nel browser (OCR: Tesseract). Formati data supportati: <code>mm/dd/yy</code>, <code>Sep 26, 2025</code>.</div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function Results({ putAbs, callAbs, parsed }){
+      return (
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="rounded-2xl bg-white border p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="font-semibold">PUT — risultati per scadenza</div>
+              <div className="text-sm text-slate-600"><strong>ASSOLUTO PUT:</strong> {putAbs.min ?? ''} – {putAbs.max ?? ''}</div>
+            </div>
+            {parsed.puts.length===0? (
+              <div className="text-slate-500 text-sm">Nessun PUT rilevato.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left border-b">
+                      <th className="py-2">Scadenza</th>
+                      <th>Min</th>
+                      <th>Max</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {parsed.puts.map((r,i)=> (
+                      <tr key={i} className="border-b last:border-0">
+                        <td className="py-2 font-medium">{r.date}</td>
+                        <td>{r.min??''}</td>
+                        <td>{r.max??''}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl bg-white border p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="font-semibold">CALL — risultati per scadenza</div>
+              <div className="text-sm text-slate-600"><strong>ASSOLUTO CALL:</strong> {callAbs.min ?? ''} – {callAbs.max ?? ''}</div>
+            </div>
+            {parsed.calls.length===0? (
+              <div className="text-slate-500 text-sm">Nessun CALL rilevato.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left border-b">
+                      <th className="py-2">Scadenza</th>
+                      <th>Min</th>
+                      <th>Max</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {parsed.calls.map((r,i)=> (
+                      <tr key={i} className="border-b last:border-0">
+                        <td className="py-2 font-medium">{r.date}</td>
+                        <td>{r.min??''}</td>
+                        <td>{r.max??''}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./service-worker.js').catch(console.error);
+      });
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
